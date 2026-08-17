@@ -1,0 +1,879 @@
+From 224283c17f626858e904831f7ba678c210ece564 Mon Sep 17 00:00:00 2001
+From: Cursor Agent <cursoragent@cursor.com>
+Date: Mon, 17 Aug 2026 18:21:26 +0000
+Subject: [PATCH] fix: address ConnectAd PR review feedback
+
+- Drop unmatched/multi-format bids instead of silently falling back to banner
+- Use jsonutil.Marshal and map[string]json.RawMessage for imp.ext
+- Declare OpenRTB 2.6 + GPP support; switch endpoint to HTTPS
+- Clarify endpointUrl schema docs; remove committed coverage.out
+- Add fixtures for unknown imp id and multi-format with/without mtype
+---
+ adapters/connectad/connectad.go               |  83 ++++++++----
+ adapters/connectad/connectad_test.go          |   2 +-
+ .../connectadtest/exemplary/audio.json        |   2 +-
+ .../exemplary/multi-format-with-mtype.json    | 126 ++++++++++++++++++
+ .../connectadtest/exemplary/native.json       |   2 +-
+ .../exemplary/optional-params.json            |   2 +-
+ .../exemplary/simple-banner.json              |   2 +-
+ .../connectadtest/exemplary/video.json        |   2 +-
+ .../connectadtest/supplemental/204.json       |   2 +-
+ .../supplemental/badresponse.json             |   2 +-
+ .../supplemental/banner-multi.json            |   2 +-
+ .../connectadtest/supplemental/err500.json    |   2 +-
+ .../connectadtest/supplemental/ipv6.json      |   2 +-
+ .../multi-format-without-mtype.json           | 119 +++++++++++++++++
+ .../connectadtest/supplemental/no_device.json |   2 +-
+ .../connectadtest/supplemental/no_dnt.json    |   2 +-
+ .../supplemental/unknown-imp-id.json          | 126 ++++++++++++++++++
+ coverage.out                                  |  83 ------------
+ static/bidder-info/connectad.yaml             |  11 +-
+ static/bidder-params/connectad.json           |   4 +-
+ 20 files changed, 450 insertions(+), 128 deletions(-)
+ create mode 100644 adapters/connectad/connectadtest/exemplary/multi-format-with-mtype.json
+ create mode 100644 adapters/connectad/connectadtest/supplemental/multi-format-without-mtype.json
+ create mode 100644 adapters/connectad/connectadtest/supplemental/unknown-imp-id.json
+ delete mode 100644 coverage.out
+
+diff --git a/adapters/connectad/connectad.go b/adapters/connectad/connectad.go
+index 5461dcd..9946129 100644
+--- a/adapters/connectad/connectad.go
++++ b/adapters/connectad/connectad.go
+@@ -37,7 +37,7 @@ func (a *ConnectAdAdapter) MakeRequests(request *openrtb2.BidRequest, reqInfo *a
+ 		})
+ 	}
+ 
+-	data, err := json.Marshal(request)
++	data, err := jsonutil.Marshal(request)
+ 	if err != nil {
+ 		return nil, []error{&errortypes.BadInput{
+ 			Message: "Error in packaging request to JSON",
+@@ -92,26 +92,15 @@ func (a *ConnectAdAdapter) MakeBids(bidReq *openrtb2.BidRequest, unused *adapter
+ 	}
+ 
+ 	bidResponse := adapters.NewBidderResponseWithBidsCapacity(len(bidResp.SeatBid))
++	impMediaTypes := buildImpMediaTypeLookup(bidReq.Imp)
+ 
+-	// Map requested media types for fallback BidType resolution
+-	impMediaTypeReq := map[string]openrtb_ext.BidType{}
+-	for _, imp := range bidReq.Imp {
+-		if imp.Banner != nil {
+-			impMediaTypeReq[imp.ID] = openrtb_ext.BidTypeBanner
+-		} else if imp.Video != nil {
+-			impMediaTypeReq[imp.ID] = openrtb_ext.BidTypeVideo
+-		} else if imp.Native != nil {
+-			impMediaTypeReq[imp.ID] = openrtb_ext.BidTypeNative
+-		} else if imp.Audio != nil {
+-			impMediaTypeReq[imp.ID] = openrtb_ext.BidTypeAudio
+-		}
+-	}
+-
++	var errs []error
+ 	for _, sb := range bidResp.SeatBid {
+ 		for i := range sb.Bid {
+-			bidType, err := getMediaTypeForBid(sb.Bid[i], impMediaTypeReq)
++			bidType, err := getMediaTypeForBid(sb.Bid[i], impMediaTypes)
+ 			if err != nil {
+-				bidType = openrtb_ext.BidTypeBanner // Fallback
++				errs = append(errs, err)
++				continue
+ 			}
+ 
+ 			bidResponse.Bids = append(bidResponse.Bids, &adapters.TypedBid{
+@@ -121,10 +110,43 @@ func (a *ConnectAdAdapter) MakeBids(bidReq *openrtb2.BidRequest, unused *adapter
+ 		}
+ 	}
+ 
+-	return bidResponse, nil
++	return bidResponse, errs
++}
++
++type impMediaTypeLookup struct {
++	singleFormat map[string]openrtb_ext.BidType
++	knownImps    map[string]struct{}
+ }
+ 
+-func getMediaTypeForBid(bid openrtb2.Bid, impMediaTypeReq map[string]openrtb_ext.BidType) (openrtb_ext.BidType, error) {
++func buildImpMediaTypeLookup(imps []openrtb2.Imp) impMediaTypeLookup {
++	lookup := impMediaTypeLookup{
++		singleFormat: make(map[string]openrtb_ext.BidType, len(imps)),
++		knownImps:    make(map[string]struct{}, len(imps)),
++	}
++	for _, imp := range imps {
++		lookup.knownImps[imp.ID] = struct{}{}
++
++		var types []openrtb_ext.BidType
++		if imp.Banner != nil {
++			types = append(types, openrtb_ext.BidTypeBanner)
++		}
++		if imp.Video != nil {
++			types = append(types, openrtb_ext.BidTypeVideo)
++		}
++		if imp.Native != nil {
++			types = append(types, openrtb_ext.BidTypeNative)
++		}
++		if imp.Audio != nil {
++			types = append(types, openrtb_ext.BidTypeAudio)
++		}
++		if len(types) == 1 {
++			lookup.singleFormat[imp.ID] = types[0]
++		}
++	}
++	return lookup
++}
++
++func getMediaTypeForBid(bid openrtb2.Bid, lookup impMediaTypeLookup) (openrtb_ext.BidType, error) {
+ 	switch bid.MType {
+ 	case openrtb2.MarkupBanner:
+ 		return openrtb_ext.BidTypeBanner, nil
+@@ -136,9 +158,12 @@ func getMediaTypeForBid(bid openrtb2.Bid, impMediaTypeReq map[string]openrtb_ext
+ 		return openrtb_ext.BidTypeNative, nil
+ 	}
+ 
+-	if bidType, ok := impMediaTypeReq[bid.ImpID]; ok {
++	if bidType, ok := lookup.singleFormat[bid.ImpID]; ok {
+ 		return bidType, nil
+ 	}
++	if _, known := lookup.knownImps[bid.ImpID]; known {
++		return "", fmt.Errorf("multi-format impression %s requires bid.mtype", bid.ImpID)
++	}
+ 
+ 	return "", fmt.Errorf("unmatched impression id: %s", bid.ImpID)
+ }
+@@ -196,19 +221,27 @@ func addImpInfo(imp *openrtb2.Imp, secure *int8, cadExt *openrtb_ext.ExtImpConne
+ 		imp.BidFloorCur = "USD"
+ 	}
+ 
+-	var extMap map[string]interface{}
++	var extMap map[string]json.RawMessage
+ 	if imp.Ext != nil {
+ 		if err := jsonutil.Unmarshal(imp.Ext, &extMap); err != nil {
+ 			return err
+ 		}
+ 	} else {
+-		extMap = make(map[string]interface{})
++		extMap = make(map[string]json.RawMessage)
+ 	}
+ 
+-	extMap["networkId"] = int(cadExt.NetworkID)
+-	extMap["siteId"] = int(cadExt.SiteID)
++	networkID, err := jsonutil.Marshal(int(cadExt.NetworkID))
++	if err != nil {
++		return err
++	}
++	siteID, err := jsonutil.Marshal(int(cadExt.SiteID))
++	if err != nil {
++		return err
++	}
++	extMap["networkId"] = networkID
++	extMap["siteId"] = siteID
+ 
+-	extBytes, err := json.Marshal(extMap)
++	extBytes, err := jsonutil.Marshal(extMap)
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/adapters/connectad/connectad_test.go b/adapters/connectad/connectad_test.go
+index ac876a7..c7555c2 100644
+--- a/adapters/connectad/connectad_test.go
++++ b/adapters/connectad/connectad_test.go
+@@ -10,7 +10,7 @@ import (
+ 
+ func TestJsonSamples(t *testing.T) {
+ 	bidder, buildErr := Builder(openrtb_ext.BidderConnectAd, config.Adapter{
+-		Endpoint: "http://bidder.connectad.io/API?src=pbs"}, config.Server{ExternalUrl: "http://hosturl.com", GvlID: 1, DataCenter: "2"})
++		Endpoint: "https://bidder.connectad.io/API?src=pbs"}, config.Server{ExternalUrl: "http://hosturl.com", GvlID: 1, DataCenter: "2"})
+ 
+ 	if buildErr != nil {
+ 		t.Fatalf("Builder returned unexpected error %v", buildErr)
+diff --git a/adapters/connectad/connectadtest/exemplary/audio.json b/adapters/connectad/connectadtest/exemplary/audio.json
+index 8237c33..1a8fdf4 100644
+--- a/adapters/connectad/connectadtest/exemplary/audio.json
++++ b/adapters/connectad/connectadtest/exemplary/audio.json
+@@ -31,7 +31,7 @@
+   "httpCalls": [
+     {
+       "expectedRequest": {
+-        "uri": "http://bidder.connectad.io/API?src=pbs",
++        "uri": "https://bidder.connectad.io/API?src=pbs",
+         "body": {
+           "id": "test-audio-id",
+           "imp": [
+diff --git a/adapters/connectad/connectadtest/exemplary/multi-format-with-mtype.json b/adapters/connectad/connectadtest/exemplary/multi-format-with-mtype.json
+new file mode 100644
+index 0000000..114dda2
+--- /dev/null
++++ b/adapters/connectad/connectadtest/exemplary/multi-format-with-mtype.json
+@@ -0,0 +1,126 @@
++{
++  "mockBidRequest": {
++    "id": "test-multi-format-id",
++    "imp": [
++      {
++        "id": "test-multi-format-imp-id",
++        "banner": {
++          "w": 300,
++          "h": 250
++        },
++        "video": {
++          "mimes": [
++            "video/mp4"
++          ],
++          "minduration": 5,
++          "maxduration": 30,
++          "w": 640,
++          "h": 480
++        },
++        "ext": {
++          "bidder": {
++            "siteId": 123456,
++            "networkId": 123456
++          }
++        }
++      }
++    ],
++    "site": {
++      "domain": "connectad.io",
++      "page": "http://connectad.io/"
++    },
++    "device": {
++      "ua": "Mozilla/5.0",
++      "ip": "111.111.111.111"
++    }
++  },
++  "httpCalls": [
++    {
++      "expectedRequest": {
++        "uri": "https://bidder.connectad.io/API?src=pbs",
++        "body": {
++          "id": "test-multi-format-id",
++          "imp": [
++            {
++              "id": "test-multi-format-imp-id",
++              "banner": {
++                "w": 300,
++                "h": 250
++              },
++              "video": {
++                "mimes": [
++                  "video/mp4"
++                ],
++                "minduration": 5,
++                "maxduration": 30,
++                "w": 640,
++                "h": 480
++              },
++              "ext": {
++                "bidder": {
++                  "siteId": 123456,
++                  "networkId": 123456
++                },
++                "networkId": 123456,
++                "siteId": 123456
++              },
++              "tagid": "123456",
++              "secure": 0
++            }
++          ],
++          "site": {
++            "domain": "connectad.io",
++            "page": "http://connectad.io/"
++          },
++          "device": {
++            "ua": "Mozilla/5.0",
++            "ip": "111.111.111.111"
++          }
++        },
++        "impIDs": [
++          "test-multi-format-imp-id"
++        ]
++      },
++      "mockResponse": {
++        "status": 200,
++        "body": {
++          "id": "test-multi-format-id",
++          "seatbid": [
++            {
++              "seat": "connectad",
++              "bid": [
++                {
++                  "id": "mf-video-1",
++                  "impid": "test-multi-format-imp-id",
++                  "price": 12.5,
++                  "adm": "<VAST></VAST>",
++                  "crid": "mfv1",
++                  "mtype": 2
++                }
++              ]
++            }
++          ],
++          "cur": "USD"
++        }
++      }
++    }
++  ],
++  "expectedBidResponses": [
++    {
++      "currency": "USD",
++      "bids": [
++        {
++          "bid": {
++            "id": "mf-video-1",
++            "impid": "test-multi-format-imp-id",
++            "price": 12.5,
++            "adm": "<VAST></VAST>",
++            "crid": "mfv1",
++            "mtype": 2
++          },
++          "type": "video"
++        }
++      ]
++    }
++  ]
++}
+diff --git a/adapters/connectad/connectadtest/exemplary/native.json b/adapters/connectad/connectadtest/exemplary/native.json
+index 98379d8..352ed3a 100644
+--- a/adapters/connectad/connectadtest/exemplary/native.json
++++ b/adapters/connectad/connectadtest/exemplary/native.json
+@@ -27,7 +27,7 @@
+   "httpCalls": [
+     {
+       "expectedRequest": {
+-        "uri": "http://bidder.connectad.io/API?src=pbs",
++        "uri": "https://bidder.connectad.io/API?src=pbs",
+         "body": {
+           "id": "test-native-id",
+           "imp": [
+diff --git a/adapters/connectad/connectadtest/exemplary/optional-params.json b/adapters/connectad/connectadtest/exemplary/optional-params.json
+index 39baa53..4856976 100644
+--- a/adapters/connectad/connectadtest/exemplary/optional-params.json
++++ b/adapters/connectad/connectadtest/exemplary/optional-params.json
+@@ -34,7 +34,7 @@
+   "httpCalls": [
+     {
+       "expectedRequest": {
+-        "uri": "http://bidder.connectad.io/API?src=pbs",
++        "uri": "https://bidder.connectad.io/API?src=pbs",
+         "headers": {
+           "Accept": [
+             "application/json"
+diff --git a/adapters/connectad/connectadtest/exemplary/simple-banner.json b/adapters/connectad/connectadtest/exemplary/simple-banner.json
+index 5c59ff5..b51370f 100644
+--- a/adapters/connectad/connectadtest/exemplary/simple-banner.json
++++ b/adapters/connectad/connectadtest/exemplary/simple-banner.json
+@@ -33,7 +33,7 @@
+   "httpCalls": [
+     {
+       "expectedRequest": {
+-        "uri": "http://bidder.connectad.io/API?src=pbs",
++        "uri": "https://bidder.connectad.io/API?src=pbs",
+         "headers": {
+           "Accept": [
+             "application/json"
+diff --git a/adapters/connectad/connectadtest/exemplary/video.json b/adapters/connectad/connectadtest/exemplary/video.json
+index 411dd64..519124e 100644
+--- a/adapters/connectad/connectadtest/exemplary/video.json
++++ b/adapters/connectad/connectadtest/exemplary/video.json
+@@ -31,7 +31,7 @@
+   "httpCalls": [
+     {
+       "expectedRequest": {
+-        "uri": "http://bidder.connectad.io/API?src=pbs",
++        "uri": "https://bidder.connectad.io/API?src=pbs",
+         "body": {
+           "id": "test-video-id",
+           "imp": [
+diff --git a/adapters/connectad/connectadtest/supplemental/204.json b/adapters/connectad/connectadtest/supplemental/204.json
+index ffab25a..c0496c7 100644
+--- a/adapters/connectad/connectadtest/supplemental/204.json
++++ b/adapters/connectad/connectadtest/supplemental/204.json
+@@ -33,7 +33,7 @@
+   "httpCalls": [
+     {
+       "expectedRequest": {
+-        "uri": "http://bidder.connectad.io/API?src=pbs",
++        "uri": "https://bidder.connectad.io/API?src=pbs",
+         "headers": {
+           "Accept": [
+             "application/json"
+diff --git a/adapters/connectad/connectadtest/supplemental/badresponse.json b/adapters/connectad/connectadtest/supplemental/badresponse.json
+index 0b2f8fd..c28a7ee 100644
+--- a/adapters/connectad/connectadtest/supplemental/badresponse.json
++++ b/adapters/connectad/connectadtest/supplemental/badresponse.json
+@@ -33,7 +33,7 @@
+   "httpCalls": [
+     {
+       "expectedRequest": {
+-        "uri": "http://bidder.connectad.io/API?src=pbs",
++        "uri": "https://bidder.connectad.io/API?src=pbs",
+         "headers": {
+           "Accept": [
+             "application/json"
+diff --git a/adapters/connectad/connectadtest/supplemental/banner-multi.json b/adapters/connectad/connectadtest/supplemental/banner-multi.json
+index ac27f05..e0140c1 100644
+--- a/adapters/connectad/connectadtest/supplemental/banner-multi.json
++++ b/adapters/connectad/connectadtest/supplemental/banner-multi.json
+@@ -50,7 +50,7 @@
+   "httpCalls": [
+     {
+       "expectedRequest": {
+-        "uri": "http://bidder.connectad.io/API?src=pbs",
++        "uri": "https://bidder.connectad.io/API?src=pbs",
+         "headers": {
+           "Accept": [
+             "application/json"
+diff --git a/adapters/connectad/connectadtest/supplemental/err500.json b/adapters/connectad/connectadtest/supplemental/err500.json
+index 0e2687d..a634b5e 100644
+--- a/adapters/connectad/connectadtest/supplemental/err500.json
++++ b/adapters/connectad/connectadtest/supplemental/err500.json
+@@ -33,7 +33,7 @@
+   "httpCalls": [
+     {
+       "expectedRequest": {
+-        "uri": "http://bidder.connectad.io/API?src=pbs",
++        "uri": "https://bidder.connectad.io/API?src=pbs",
+         "headers": {
+           "Accept": [
+             "application/json"
+diff --git a/adapters/connectad/connectadtest/supplemental/ipv6.json b/adapters/connectad/connectadtest/supplemental/ipv6.json
+index b9b9390..99226ca 100644
+--- a/adapters/connectad/connectadtest/supplemental/ipv6.json
++++ b/adapters/connectad/connectadtest/supplemental/ipv6.json
+@@ -33,7 +33,7 @@
+   "httpCalls": [
+     {
+       "expectedRequest": {
+-        "uri": "http://bidder.connectad.io/API?src=pbs",
++        "uri": "https://bidder.connectad.io/API?src=pbs",
+         "headers": {
+           "Accept": [
+             "application/json"
+diff --git a/adapters/connectad/connectadtest/supplemental/multi-format-without-mtype.json b/adapters/connectad/connectadtest/supplemental/multi-format-without-mtype.json
+new file mode 100644
+index 0000000..40cba48
+--- /dev/null
++++ b/adapters/connectad/connectadtest/supplemental/multi-format-without-mtype.json
+@@ -0,0 +1,119 @@
++{
++  "mockBidRequest": {
++    "id": "test-multi-format-id",
++    "imp": [
++      {
++        "id": "test-multi-format-imp-id",
++        "banner": {
++          "w": 300,
++          "h": 250
++        },
++        "video": {
++          "mimes": [
++            "video/mp4"
++          ],
++          "minduration": 5,
++          "maxduration": 30,
++          "w": 640,
++          "h": 480
++        },
++        "ext": {
++          "bidder": {
++            "siteId": 123456,
++            "networkId": 123456
++          }
++        }
++      }
++    ],
++    "site": {
++      "domain": "connectad.io",
++      "page": "http://connectad.io/"
++    },
++    "device": {
++      "ua": "Mozilla/5.0",
++      "ip": "111.111.111.111"
++    }
++  },
++  "httpCalls": [
++    {
++      "expectedRequest": {
++        "uri": "https://bidder.connectad.io/API?src=pbs",
++        "body": {
++          "id": "test-multi-format-id",
++          "imp": [
++            {
++              "id": "test-multi-format-imp-id",
++              "banner": {
++                "w": 300,
++                "h": 250
++              },
++              "video": {
++                "mimes": [
++                  "video/mp4"
++                ],
++                "minduration": 5,
++                "maxduration": 30,
++                "w": 640,
++                "h": 480
++              },
++              "ext": {
++                "bidder": {
++                  "siteId": 123456,
++                  "networkId": 123456
++                },
++                "networkId": 123456,
++                "siteId": 123456
++              },
++              "tagid": "123456",
++              "secure": 0
++            }
++          ],
++          "site": {
++            "domain": "connectad.io",
++            "page": "http://connectad.io/"
++          },
++          "device": {
++            "ua": "Mozilla/5.0",
++            "ip": "111.111.111.111"
++          }
++        },
++        "impIDs": [
++          "test-multi-format-imp-id"
++        ]
++      },
++      "mockResponse": {
++        "status": 200,
++        "body": {
++          "id": "test-multi-format-id",
++          "seatbid": [
++            {
++              "seat": "connectad",
++              "bid": [
++                {
++                  "id": "mf-1",
++                  "impid": "test-multi-format-imp-id",
++                  "price": 12.5,
++                  "adm": "test-adm",
++                  "crid": "mf1"
++                }
++              ]
++            }
++          ],
++          "cur": "USD"
++        }
++      }
++    }
++  ],
++  "expectedBidResponses": [
++    {
++      "currency": "USD",
++      "bids": []
++    }
++  ],
++  "expectedMakeBidsErrors": [
++    {
++      "value": "multi-format impression test-multi-format-imp-id requires bid.mtype",
++      "comparison": "literal"
++    }
++  ]
++}
+diff --git a/adapters/connectad/connectadtest/supplemental/no_device.json b/adapters/connectad/connectadtest/supplemental/no_device.json
+index e85f336..858f2ca 100644
+--- a/adapters/connectad/connectadtest/supplemental/no_device.json
++++ b/adapters/connectad/connectadtest/supplemental/no_device.json
+@@ -28,7 +28,7 @@
+   "httpCalls": [
+     {
+       "expectedRequest": {
+-        "uri": "http://bidder.connectad.io/API?src=pbs",
++        "uri": "https://bidder.connectad.io/API?src=pbs",
+         "headers": {
+           "Accept": [
+             "application/json"
+diff --git a/adapters/connectad/connectadtest/supplemental/no_dnt.json b/adapters/connectad/connectadtest/supplemental/no_dnt.json
+index 0ab479e..134bc77 100644
+--- a/adapters/connectad/connectadtest/supplemental/no_dnt.json
++++ b/adapters/connectad/connectadtest/supplemental/no_dnt.json
+@@ -32,7 +32,7 @@
+   "httpCalls": [
+     {
+       "expectedRequest": {
+-        "uri": "http://bidder.connectad.io/API?src=pbs",
++        "uri": "https://bidder.connectad.io/API?src=pbs",
+         "headers": {
+           "Accept": [
+             "application/json"
+diff --git a/adapters/connectad/connectadtest/supplemental/unknown-imp-id.json b/adapters/connectad/connectadtest/supplemental/unknown-imp-id.json
+new file mode 100644
+index 0000000..b21e221
+--- /dev/null
++++ b/adapters/connectad/connectadtest/supplemental/unknown-imp-id.json
+@@ -0,0 +1,126 @@
++{
++  "mockBidRequest": {
++    "id": "test-request-id",
++    "imp": [
++      {
++        "id": "test-banner-imp-id",
++        "banner": {
++          "format": [
++            {
++              "w": 300,
++              "h": 250
++            }
++          ]
++        },
++        "ext": {
++          "bidder": {
++            "siteId": 123456,
++            "networkId": 123456
++          }
++        }
++      }
++    ],
++    "site": {
++      "domain": "connectad.io",
++      "page": "http://connectad.io/"
++    },
++    "device": {
++      "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/85.0.4183.83 Safari/537.36",
++      "ip": "111.111.111.111",
++      "dnt": 1
++    }
++  },
++  "httpCalls": [
++    {
++      "expectedRequest": {
++        "uri": "https://bidder.connectad.io/API?src=pbs",
++        "headers": {
++          "Accept": [
++            "application/json"
++          ],
++          "Content-Type": [
++            "application/json;charset=utf-8"
++          ],
++          "X-Forwarded-For": [
++            "111.111.111.111"
++          ],
++          "Dnt": [
++            "1"
++          ],
++          "User-Agent": [
++            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/85.0.4183.83 Safari/537.36"
++          ]
++        },
++        "body": {
++          "id": "test-request-id",
++          "imp": [
++            {
++              "id": "test-banner-imp-id",
++              "banner": {
++                "w": 300,
++                "h": 250
++              },
++              "tagid": "123456",
++              "secure": 0,
++              "ext": {
++                "bidder": {
++                  "siteId": 123456,
++                  "networkId": 123456
++                },
++                "networkId": 123456,
++                "siteId": 123456
++              }
++            }
++          ],
++          "site": {
++            "domain": "connectad.io",
++            "page": "http://connectad.io/"
++          },
++          "device": {
++            "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/85.0.4183.83 Safari/537.36",
++            "ip": "111.111.111.111",
++            "dnt": 1
++          }
++        },
++        "impIDs": [
++          "test-banner-imp-id"
++        ]
++      },
++      "mockResponse": {
++        "status": 200,
++        "body": {
++          "id": "test-request-id",
++          "seatbid": [
++            {
++              "seat": "connectad",
++              "bid": [
++                {
++                  "id": "unknown-imp-bid",
++                  "impid": "unknown-imp-id",
++                  "price": 20,
++                  "adm": "test-adm",
++                  "crid": "6645x",
++                  "h": 250,
++                  "w": 300
++                }
++              ]
++            }
++          ],
++          "cur": "USD"
++        }
++      }
++    }
++  ],
++  "expectedBidResponses": [
++    {
++      "currency": "USD",
++      "bids": []
++    }
++  ],
++  "expectedMakeBidsErrors": [
++    {
++      "value": "unmatched impression id: unknown-imp-id",
++      "comparison": "literal"
++    }
++  ]
++}
+diff --git a/coverage.out b/coverage.out
+deleted file mode 100644
+index 7eb33b3..0000000
+--- a/coverage.out
++++ /dev/null
+@@ -1,83 +0,0 @@
+-mode: set
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:23.119,28.2 2 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:30.142,34.48 2 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:34.48,38.3 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:40.2,41.16 2 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:41.16,45.3 1 0
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:47.2,50.27 4 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:50.27,53.30 3 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:53.30,55.4 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:55.9,55.39 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:55.39,57.4 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:58.3,58.32 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:58.32,60.4 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:60.9,62.4 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:65.2,71.10 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:74.164,76.48 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:76.48,78.3 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:80.2,80.41 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:80.41,84.3 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:86.2,88.67 2 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:88.67,92.3 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:94.2,98.33 3 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:98.33,99.24 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:99.24,101.4 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:101.9,101.30 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:101.30,103.4 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:103.9,103.31 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:103.31,105.4 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:105.9,105.30 1 0
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:105.30,107.4 1 0
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:110.2,110.37 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:110.37,111.25 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:111.25,113.18 2 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:113.18,115.5 1 0
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:117.4,120.6 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:124.2,124.25 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:127.120,128.19 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:129.29,130.40 1 0
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:131.28,132.39 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:133.28,134.39 1 0
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:135.29,136.40 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:139.2,139.51 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:139.51,141.3 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:143.2,143.65 1 0
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:146.55,152.52 5 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:152.52,154.46 2 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:154.46,156.4 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:159.2,159.34 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:159.34,161.17 2 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:161.17,163.12 2 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:166.3,166.85 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:166.85,170.12 2 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:173.3,173.59 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:173.59,175.12 2 0
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:178.3,178.48 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:178.48,180.12 2 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:182.3,182.33 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:185.2,187.15 2 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:190.93,194.26 3 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:194.26,197.3 2 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:199.2,200.20 2 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:200.20,201.62 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:201.62,203.4 1 0
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:204.8,206.3 1 0
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:208.2,212.16 4 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:212.16,214.3 1 0
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:215.2,217.12 2 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:220.86,221.26 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:221.26,223.3 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:226.76,228.64 2 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:228.64,232.3 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:234.2,235.70 2 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:235.70,239.3 1 0
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:241.2,241.24 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:241.24,245.3 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:247.2,247.21 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:250.48,251.23 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:251.23,253.3 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:255.2,255.48 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:255.48,259.30 3 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:259.30,263.4 1 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:264.3,268.22 5 1
+-github.com/prebid/prebid-server/v4/adapters/connectad/connectad.go:271.2,271.12 1 1
+diff --git a/static/bidder-info/connectad.yaml b/static/bidder-info/connectad.yaml
+index 8085779..6adf6a5 100644
+--- a/static/bidder-info/connectad.yaml
++++ b/static/bidder-info/connectad.yaml
+@@ -1,16 +1,19 @@
+ # Please uncomment the appropriate endpoint URL for your datacenter
+ # Europe
+-endpoint: "http://bidder.connectad.io/API?src=pbs"
++endpoint: "https://bidder.connectad.io/API?src=pbs"
+ # North/South America
+-# endpoint: "http://bidder-us.connectad.io/API?src=pbs"
++# endpoint: "https://bidder-us.connectad.io/API?src=pbs"
+ # APAC
+-# endpoint: "http://bidder-apac.connectad.io/API?src=pbs"
++# endpoint: "https://bidder-apac.connectad.io/API?src=pbs"
+ geoscope:
+   - global
+ maintainer:
+   email: "support@connectad.io"
+ endpointCompression: gzip
+ gvlVendorID: 138
++openrtb:
++  version: 2.6
++  gpp-supported: true
+ capabilities:
+   app:
+     mediaTypes:
+@@ -32,4 +35,4 @@ userSync:
+   iframe:
+     url: "https://sync.connectad.io/iFrameSyncer?gdpr={{.GDPR}}&consent={{.GDPRConsent}}&us_privacy={{.USPrivacy}}&gpp={{.GPP}}&gpp_sid={{.GPPSID}}&cb={{.RedirectURL}}"
+     userMacro: ""
+-    # connectad appends the user id to end of the redirect url and does not utilize a macro
+\ No newline at end of file
++    # connectad appends the user id to end of the redirect url and does not utilize a macro
+diff --git a/static/bidder-params/connectad.json b/static/bidder-params/connectad.json
+index 84ca5de..ebb2708 100644
+--- a/static/bidder-params/connectad.json
++++ b/static/bidder-params/connectad.json
+@@ -1,4 +1,3 @@
+-
+ {
+   "$schema": "http://json-schema.org/draft-04/schema#",
+   "title": "ConnectAd S2S Adapter Params",
+@@ -26,9 +25,8 @@
+     },
+     "endpointUrl": {
+       "type": "string",
+-      "description": "Client-side only (Prebid.js): override the bid endpoint URL for testing or a custom datacenter. Ignored by Prebid Server, which always uses its configured endpoint."
++      "description": "Client-side only (Prebid.js): override the bid endpoint URL for testing or a custom datacenter. Prebid Server always uses its configured endpoint and does not route based on this value; if present it may still be forwarded inside imp.ext.bidder."
+     }
+   },
+   "required": ["networkId", "siteId"]
+ }
+-  
+-- 
+2.43.0
+
