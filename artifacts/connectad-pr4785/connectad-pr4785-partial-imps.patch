@@ -1,0 +1,186 @@
+From e64096b521353e89d650db6540044c91267403ed Mon Sep 17 00:00:00 2001
+From: Cursor Agent <cursoragent@cursor.com>
+Date: Tue, 18 Aug 2026 18:31:18 +0000
+Subject: [PATCH] fix: continue MakeRequests with remaining valid impressions
+
+Only abort when preprocess leaves no impressions, matching the standard
+Prebid Go partial-failure pattern so valid imps still get bid.
+---
+ adapters/connectad/connectad.go               |   5 +-
+ .../supplemental/partial-valid-imps.json      | 148 ++++++++++++++++++
+ 2 files changed, 150 insertions(+), 3 deletions(-)
+ create mode 100644 adapters/connectad/connectadtest/supplemental/partial-valid-imps.json
+
+diff --git a/adapters/connectad/connectad.go b/adapters/connectad/connectad.go
+index 9946129..13bb99e 100644
+--- a/adapters/connectad/connectad.go
++++ b/adapters/connectad/connectad.go
+@@ -29,9 +29,8 @@ func Builder(bidderName openrtb_ext.BidderName, config config.Adapter, server co
+ 
+ func (a *ConnectAdAdapter) MakeRequests(request *openrtb2.BidRequest, reqInfo *adapters.ExtraRequestInfo) ([]*adapters.RequestData, []error) {
+ 
+-	var errs []error
+-
+-	if errs := preprocess(request); len(errs) > 0 {
++	errs := preprocess(request)
++	if len(request.Imp) == 0 {
+ 		return nil, append(errs, &errortypes.BadInput{
+ 			Message: "Error in preprocess of Imp",
+ 		})
+diff --git a/adapters/connectad/connectadtest/supplemental/partial-valid-imps.json b/adapters/connectad/connectadtest/supplemental/partial-valid-imps.json
+new file mode 100644
+index 0000000..cefcd96
+--- /dev/null
++++ b/adapters/connectad/connectadtest/supplemental/partial-valid-imps.json
+@@ -0,0 +1,148 @@
++{
++  "mockBidRequest": {
++    "id": "test-request-id",
++    "imp": [
++      {
++        "id": "valid-banner-imp-id",
++        "banner": {
++          "format": [
++            {
++              "w": 300,
++              "h": 250
++            }
++          ]
++        },
++        "ext": {
++          "bidder": {
++            "siteId": 123456,
++            "networkId": 123456
++          }
++        }
++      },
++      {
++        "id": "invalid-no-format-imp-id",
++        "ext": {
++          "bidder": {
++            "siteId": 123456,
++            "networkId": 123456
++          }
++        }
++      }
++    ],
++    "site": {
++      "domain": "connectad.io",
++      "page": "http://connectad.io/"
++    },
++    "device": {
++      "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/85.0.4183.83 Safari/537.36",
++      "ip": "111.111.111.111",
++      "dnt": 1
++    }
++  },
++  "httpCalls": [
++    {
++      "expectedRequest": {
++        "uri": "https://bidder.connectad.io/API?src=pbs",
++        "headers": {
++          "Accept": [
++            "application/json"
++          ],
++          "Content-Type": [
++            "application/json;charset=utf-8"
++          ],
++          "X-Forwarded-For": [
++            "111.111.111.111"
++          ],
++          "Dnt": [
++            "1"
++          ],
++          "User-Agent": [
++            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/85.0.4183.83 Safari/537.36"
++          ]
++        },
++        "body": {
++          "id": "test-request-id",
++          "imp": [
++            {
++              "id": "valid-banner-imp-id",
++              "banner": {
++                "w": 300,
++                "h": 250
++              },
++              "tagid": "123456",
++              "secure": 0,
++              "ext": {
++                "bidder": {
++                  "siteId": 123456,
++                  "networkId": 123456
++                },
++                "networkId": 123456,
++                "siteId": 123456
++              }
++            }
++          ],
++          "site": {
++            "domain": "connectad.io",
++            "page": "http://connectad.io/"
++          },
++          "device": {
++            "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/85.0.4183.83 Safari/537.36",
++            "ip": "111.111.111.111",
++            "dnt": 1
++          }
++        },
++        "impIDs": [
++          "valid-banner-imp-id"
++        ]
++      },
++      "mockResponse": {
++        "status": 200,
++        "body": {
++          "id": "test-request-id",
++          "seatbid": [
++            {
++              "seat": "connectad",
++              "bid": [
++                {
++                  "id": "valid-bid",
++                  "impid": "valid-banner-imp-id",
++                  "price": 20,
++                  "adm": "test-adm",
++                  "crid": "6645x",
++                  "h": 250,
++                  "w": 300
++                }
++              ]
++            }
++          ],
++          "cur": "USD"
++        }
++      }
++    }
++  ],
++  "expectedMakeRequestsErrors": [
++    {
++      "value": "We need a Banner, Video, Native or Audio Object in the request",
++      "comparison": "literal"
++    }
++  ],
++  "expectedBidResponses": [
++    {
++      "currency": "USD",
++      "bids": [
++        {
++          "bid": {
++            "id": "valid-bid",
++            "impid": "valid-banner-imp-id",
++            "price": 20,
++            "adm": "test-adm",
++            "crid": "6645x",
++            "w": 300,
++            "h": 250
++          },
++          "type": "banner"
++        }
++      ]
++    }
++  ]
++}
+-- 
+2.43.0
+
